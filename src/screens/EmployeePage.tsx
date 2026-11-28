@@ -14,6 +14,19 @@ import ReferenceCards from '../components/chat/ReferenceCards'
 import ChatHistorySidebar from '../components/chat/ChatHistorySidebar'
 import type { CanvasEvent } from '../components/chat/AgentCanvas'
 import {
+  applyCompletedTurnToMessages,
+  createDraftViewKey,
+  finishConversationRun,
+  mergeLoadedWithPendingRun,
+  rekeyConversationError,
+  rekeyConversationRun,
+  setConversationError,
+  startConversationRun,
+  updateConversationRun,
+  type ConversationErrorMap,
+  type ConversationRunMap,
+} from '../components/chat/conversationRuns'
+import {
   isClarificationAnswered,
   type BrainProposalCardData,
   type ChatMessage,
@@ -54,12 +67,12 @@ export default function EmployeePage() {
   const [mobileTab, setMobileTab] = useState<'chat' | 'canvas'>('chat')
   const [input, setInput] = useState('')
   const [messages, setMessages] = useState<ChatMessage[]>([])
-  const [sending, setSending] = useState(false)
-  const [liveStatus, setLiveStatus] = useState<string | null>(null)
-  const [error, setError] = useState<string | null>(null)
 
   const [conversations, setConversations] = useState<ConversationSummary[]>([])
   const [activeId, setActiveId] = useState<string | null>(null)
+  const [viewKey, setViewKey] = useState<string>(() => createDraftViewKey('initial'))
+  const [runsByView, setRunsByView] = useState<ConversationRunMap>({})
+  const [errorsByView, setErrorsByView] = useState<ConversationErrorMap>({})
   const [historyOpen, setHistoryOpen] = useState(false)
   const [historyLoading, setHistoryLoading] = useState(false)
 
@@ -74,7 +87,24 @@ export default function EmployeePage() {
 
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const autoRanRef = useRef(false)
-  const sendingRef = useRef(false)
+  const viewKeyRef = useRef(viewKey)
+  const runsRef = useRef<ConversationRunMap>({})
+  const selectAbortRef = useRef<AbortController | null>(null)
+  const selectSeqRef = useRef(0)
+
+  const mutateRuns = useCallback((updater: (current: ConversationRunMap) => ConversationRunMap) => {
+    const next = updater(runsRef.current)
+    runsRef.current = next
+    setRunsByView(next)
+  }, [])
+
+  const activeRun = runsByView[viewKey] ?? null
+  const sending = activeRun !== null
+  const liveStatus = activeRun?.liveStatus ?? null
+  const error = errorsByView[viewKey] ?? null
+  const displayedCanvasEvents = activeRun ? activeRun.events : canvasEvents
+  const displayedTraceId = activeRun ? activeRun.traceId : selectedTraceId
+  const displayedUserMessage = activeRun ? activeRun.userText : selectedUserMessage
 
   const loadConversations = useCallback(async () => {
     setHistoryLoading(true)
@@ -103,6 +133,7 @@ export default function EmployeePage() {
   }, [messages, sending])
 
   const selectTrace = useCallback(async (traceId: string, messageId: string, userText: string) => {
+    const requestViewKey = viewKeyRef.current
     setSelectedTraceId(traceId)
     setActiveMessageId(messageId)
     setSelectedUserMessage(userText)
@@ -117,9 +148,13 @@ export default function EmployeePage() {
       if (!response.ok) throw new Error(data.error ?? 'Could not load trace.')
       const events = data.events ?? []
       traceCacheRef.current.set(traceId, events)
-      setCanvasEvents(events)
+      if (viewKeyRef.current === requestViewKey) {
+        setCanvasEvents(events)
+      }
     } catch {
-      setCanvasEvents([])
+      if (viewKeyRef.current === requestViewKey) {
+        setCanvasEvents([])
+      }
     }
   }, [])
 
@@ -131,32 +166,53 @@ export default function EmployeePage() {
   }, [])
 
   const selectConversation = useCallback(async (id: string): Promise<ChatMessage[]> => {
+    selectAbortRef.current?.abort()
+    const controller = new AbortController()
+    selectAbortRef.current = controller
+    const seq = ++selectSeqRef.current
+
+    viewKeyRef.current = id
+    setViewKey(id)
     setActiveId(id)
-    setError(null)
+    setMessages([])
+    setErrorsByView((current) => setConversationError(current, id, null))
     setHistoryOpen(false)
     resetCanvas()
     try {
-      const response = await fetch(`/api/employee/conversations/${id}`)
-      const data = (await response.json()) as { messages?: Array<{ id: string; role: 'user' | 'assistant'; content: string; metadata?: ChatMessage['metadata'] }>; error?: string }
+      const response = await fetch(`/api/employee/conversations/${id}`, {
+        signal: controller.signal,
+      })
+      const data = (await response.json()) as {
+        messages?: Array<{ id: string; role: 'user' | 'assistant'; content: string; metadata?: ChatMessage['metadata'] }>
+        error?: string
+      }
       if (!response.ok) throw new Error(data.error ?? 'Could not load this conversation.')
+      if (seq !== selectSeqRef.current || controller.signal.aborted) return []
       const loaded: ChatMessage[] = (data.messages ?? []).map((m) => ({
         id: m.id,
         role: m.role,
         content: m.content,
         metadata: m.metadata,
       }))
-      setMessages(loaded)
-      return loaded
+      const merged = mergeLoadedWithPendingRun(loaded, runsRef.current[id])
+      setMessages(merged)
+      return merged
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Could not load this conversation.')
+      if (controller.signal.aborted || seq !== selectSeqRef.current) return []
+      const msg = err instanceof Error ? err.message : 'Could not load this conversation.'
+      setErrorsByView((current) => setConversationError(current, id, msg))
       return []
     }
   }, [resetCanvas])
 
   const newChat = useCallback(() => {
+    selectAbortRef.current?.abort()
+    selectSeqRef.current += 1
+    const nextDraftKey = createDraftViewKey(crypto.randomUUID())
+    viewKeyRef.current = nextDraftKey
+    setViewKey(nextDraftKey)
     setActiveId(null)
     setMessages([])
-    setError(null)
     setInput('')
     setHistoryOpen(false)
     setMobileTab('chat')
@@ -171,36 +227,54 @@ export default function EmployeePage() {
           const data = (await response.json().catch(() => ({}))) as { error?: string }
           throw new Error(data.error ?? 'Could not delete this conversation.')
         }
+        mutateRuns((current) => finishConversationRun(current, id))
+        setErrorsByView((current) => setConversationError(current, id, null))
         if (id === activeId) newChat()
         await loadConversations()
       } catch (err) {
-        setError(err instanceof Error ? err.message : 'Could not delete this conversation.')
+        const msg = err instanceof Error ? err.message : 'Could not delete this conversation.'
+        const targetKey = viewKeyRef.current
+        setErrorsByView((current) => setConversationError(current, targetKey, msg))
       }
     },
-    [activeId, loadConversations, newChat],
+    [activeId, loadConversations, mutateRuns, newChat],
   )
 
-  const send = async (override?: string, context?: { conversationId: string; baseMessages: ChatMessage[] }) => {
+  const send = async (override?: string, context?: { conversationId: string | null; baseMessages: ChatMessage[] }) => {
     const text = (override ?? input).trim()
-    if (!text || sendingRef.current || sending) return
-    sendingRef.current = true
+    const conversationId = context ? context.conversationId : activeId
+    let streamKey = conversationId || viewKeyRef.current
+    if (!text || runsRef.current[streamKey]) return
+
     const baseMessages = context?.baseMessages ?? messages
-    const conversationId = context?.conversationId ?? activeId
     const userMessage: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: text }
     const nextMessages: ChatMessage[] = [...baseMessages, userMessage]
-    setMessages(nextMessages)
-    setInput('')
-    setSending(true)
-    setLiveStatus(null)
-    setError(null)
-    // Start a live Canvas session right away so streamed events appear step-by-step.
-    // Keep prior Canvas events visible on continuation turns until the new turn's trace arrives.
-    setSelectedTraceId('live')
-    setActiveMessageId(null)
-    setSelectedUserMessage(text)
-    if (baseMessages.length === 0) {
-      setCanvasEvents([])
+    const initialEvents = baseMessages.length === 0 ? [] : canvasEvents
+
+    mutateRuns((current) =>
+      startConversationRun(current, {
+        key: streamKey,
+        conversationId: conversationId ?? null,
+        traceId: 'live',
+        liveStatus: null,
+        events: initialEvents,
+        userText: text,
+        pendingUserMessage: userMessage,
+      }),
+    )
+    setErrorsByView((current) => setConversationError(current, streamKey, null))
+
+    if (viewKeyRef.current === streamKey) {
+      setMessages(nextMessages)
+      setInput('')
+      setSelectedTraceId('live')
+      setActiveMessageId(null)
+      setSelectedUserMessage(text)
+      if (baseMessages.length === 0) {
+        setCanvasEvents([])
+      }
     }
+
     try {
       const response = await fetch('/api/employee/chat', {
         method: 'POST',
@@ -232,13 +306,40 @@ export default function EmployeePage() {
           if (dataLines.length === 0) return
           const payload = JSON.parse(dataLines.join('\n')) as Record<string, unknown>
           if (eventName === 'init') {
-            if (typeof payload.conversationId === 'string') setActiveId(payload.conversationId)
-            if (typeof payload.traceId === 'string') setSelectedTraceId(payload.traceId)
+            if (typeof payload.conversationId === 'string') {
+              const resolvedId = payload.conversationId
+              const prevKey = streamKey
+              streamKey = resolvedId
+              mutateRuns((current) => rekeyConversationRun(current, prevKey, resolvedId, resolvedId))
+              setErrorsByView((current) => rekeyConversationError(current, prevKey, resolvedId))
+              if (viewKeyRef.current === prevKey) {
+                viewKeyRef.current = resolvedId
+                setViewKey(resolvedId)
+                setActiveId(resolvedId)
+              }
+            }
+            if (typeof payload.traceId === 'string') {
+              const traceId = payload.traceId
+              mutateRuns((current) =>
+                updateConversationRun(current, streamKey, (run) => ({ ...run, traceId })),
+              )
+              if (viewKeyRef.current === streamKey) {
+                setSelectedTraceId(traceId)
+              }
+            }
           } else if (eventName === 'status') {
-            if (typeof payload.label === 'string') setLiveStatus(payload.label)
+            if (typeof payload.label === 'string') {
+              const label = payload.label
+              mutateRuns((current) =>
+                updateConversationRun(current, streamKey, (run) => ({ ...run, liveStatus: label })),
+              )
+            }
           } else if (eventName === 'trace') {
             if (Array.isArray(payload.events)) {
-              setCanvasEvents(payload.events as CanvasEvent[])
+              const events = payload.events as CanvasEvent[]
+              mutateRuns((current) =>
+                updateConversationRun(current, streamKey, (run) => ({ ...run, events })),
+              )
             }
           } else if (eventName === 'done') {
             data = payload as unknown as ChatApiResponse
@@ -273,6 +374,19 @@ export default function EmployeePage() {
 
       const finalData = data as ChatApiResponse
       if (finalData.heavyTasks) setHeavyTasks(finalData.heavyTasks)
+      if (finalData.conversationId && finalData.conversationId !== streamKey) {
+        const resolvedId = finalData.conversationId
+        const prevKey = streamKey
+        streamKey = resolvedId
+        mutateRuns((current) => rekeyConversationRun(current, prevKey, resolvedId, resolvedId))
+        setErrorsByView((current) => rekeyConversationError(current, prevKey, resolvedId))
+        if (viewKeyRef.current === prevKey) {
+          viewKeyRef.current = resolvedId
+          setViewKey(resolvedId)
+          setActiveId(resolvedId)
+        }
+      }
+
       const assistantMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: 'assistant',
@@ -287,33 +401,37 @@ export default function EmployeePage() {
           stopReason: finalData.stopReason,
         },
       }
-      const boundMessages = nextMessages.map((m) =>
-        m.id === userMessage.id && finalData.traceId
-          ? { ...m, metadata: { ...m.metadata, traceId: finalData.traceId } }
-          : m,
-      )
-      setMessages([...boundMessages, assistantMessage])
-      if (finalData.conversationId) setActiveId(finalData.conversationId)
+
       if (finalData.traceId) {
-        const events = finalData.events ?? []
-        traceCacheRef.current.set(finalData.traceId, events)
-        setSelectedTraceId(finalData.traceId)
-        setActiveMessageId(assistantMessage.id)
-        setSelectedUserMessage(text)
-        setCanvasEvents(events)
+        traceCacheRef.current.set(finalData.traceId, finalData.events ?? [])
+      }
+
+      mutateRuns((current) => finishConversationRun(current, streamKey))
+
+      if (viewKeyRef.current === streamKey) {
+        setMessages((current) =>
+          applyCompletedTurnToMessages(current, userMessage, assistantMessage, finalData.traceId),
+        )
+        if (finalData.conversationId) setActiveId(finalData.conversationId)
+        if (finalData.traceId) {
+          const events = finalData.events ?? []
+          setSelectedTraceId(finalData.traceId)
+          setActiveMessageId(assistantMessage.id)
+          setSelectedUserMessage(text)
+          setCanvasEvents(events)
+        }
       }
       void loadConversations()
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Something went wrong. Please try again.'
-      setError(message)
-      setMessages((current) => [
-        ...current,
-        { id: crypto.randomUUID(), role: 'assistant', content: message, error: true },
-      ])
-    } finally {
-      sendingRef.current = false
-      setLiveStatus(null)
-      setSending(false)
+      mutateRuns((current) => finishConversationRun(current, streamKey))
+      setErrorsByView((current) => setConversationError(current, streamKey, message))
+      if (viewKeyRef.current === streamKey) {
+        setMessages((current) => [
+          ...current,
+          { id: crypto.randomUUID(), role: 'assistant', content: message, error: true },
+        ])
+      }
     }
   }
 
@@ -334,7 +452,7 @@ export default function EmployeePage() {
         setInput(prompt)
         if (autorun && !autoRanRef.current && baseMessages.length === 0) {
           autoRanRef.current = true
-          await send(prompt, { conversationId: conversationId ?? '', baseMessages })
+          await send(prompt, { conversationId: conversationId || null, baseMessages })
         }
       }
     })()
@@ -436,7 +554,7 @@ export default function EmployeePage() {
             <div className="mx-3.5 mt-2 flex items-start gap-2 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700 sm:mx-5">
               <AlertCircle size={14} className="mt-0.5 shrink-0" />
               <span className="flex-1">{error}</span>
-              <button type="button" onClick={() => setError(null)} aria-label={t('dismiss')} className="rounded p-0.5 hover:bg-red-100">
+              <button type="button" onClick={() => setErrorsByView((current) => setConversationError(current, viewKey, null))} aria-label={t('dismiss')} className="rounded p-0.5 hover:bg-red-100">
                 <X size={13} />
               </button>
             </div>
@@ -568,11 +686,11 @@ export default function EmployeePage() {
           </div>
           <div className="min-h-0 flex-1">
             <AgentCanvas
-              key={selectedTraceId ?? 'empty'}
+              key={displayedTraceId ?? 'empty'}
               conversationId={activeId}
-              events={canvasEvents}
+              events={displayedCanvasEvents}
               running={sending}
-              userMessage={selectedUserMessage}
+              userMessage={displayedUserMessage}
             />
           </div>
         </div>
