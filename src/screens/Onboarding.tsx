@@ -116,6 +116,7 @@ export default function Onboarding() {
   const [fieldSources, setFieldSources] = useState<Record<string, { url: string; excerpt: string }>>({})
   const [saveState, setSaveState] = useState<SaveState>('idle')
   const [conflict, setConflict] = useState(false)
+  const [socialSoonVisible, setSocialSoonVisible] = useState(false)
 
   const userId = session?.user.id
 
@@ -400,7 +401,7 @@ export default function Onboarding() {
         <div className="space-y-3">
           <button
             type="button"
-            onClick={() => { setPath('website'); setError(null); setPhase('website') }}
+            onClick={() => { setSocialSoonVisible(false); setPath('website'); setError(null); setPhase('website') }}
             className="flex w-full items-center gap-4 rounded-2xl border border-ink-200 bg-white p-4 text-start transition hover:border-primary-300 hover:bg-primary-50/40"
           >
             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary-50 text-primary-600"><Globe size={20} /></span>
@@ -411,7 +412,7 @@ export default function Onboarding() {
           </button>
           <button
             type="button"
-            onClick={() => { setPath('manual'); setError(null); setPhase('manual') }}
+            onClick={() => { setSocialSoonVisible(false); setPath('manual'); setError(null); setPhase('manual') }}
             className="flex w-full items-center gap-4 rounded-2xl border border-ink-200 bg-white p-4 text-start transition hover:border-primary-300 hover:bg-primary-50/40"
           >
             <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary-50 text-primary-600"><PenLine size={20} /></span>
@@ -422,18 +423,25 @@ export default function Onboarding() {
           </button>
           <button
             type="button"
-            disabled
-            aria-disabled="true"
-            className="flex w-full cursor-not-allowed items-center gap-4 rounded-2xl border border-ink-200 bg-ink-50 p-4 text-start opacity-60"
+            onClick={() => setSocialSoonVisible(true)}
+            className="flex w-full items-center gap-4 rounded-2xl border border-ink-200 bg-white p-4 text-start transition hover:border-primary-300 hover:bg-primary-50/40"
           >
-            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-ink-100 text-ink-400"><Share2 size={20} /></span>
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-primary-50 text-primary-600"><Share2 size={20} /></span>
             <span className="min-w-0 flex-1">
-              <span className="flex items-center gap-2 text-sm font-semibold text-ink-500">{t('socialImport')}
-                <span className="rounded-full bg-ink-200 px-2 py-0.5 text-[10px] font-medium uppercase tracking-wide text-ink-600">{t('comingSoon')}</span>
-              </span>
-              <span className="mt-0.5 block text-xs leading-5 text-ink-400">{t('socialImportDesc')}</span>
+              <span className="block text-sm font-semibold text-ink-900">{t('socialImport')}</span>
+              <span className="mt-0.5 block text-xs leading-5 text-ink-500">{t('socialImportDesc')}</span>
             </span>
           </button>
+          {socialSoonVisible && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="flex items-start gap-2.5 rounded-xl border border-primary-200 bg-primary-50 px-4 py-3 text-sm leading-6 text-primary-900"
+            >
+              <Sparkles size={16} className="mt-1 shrink-0 text-primary-600" />
+              <span>{t('socialImportSoonMessage')}</span>
+            </div>
+          )}
         </div>
       )}
 
