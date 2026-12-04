@@ -1,6 +1,6 @@
 import type { ModelMessage } from 'ai'
 import { requireApiIdentity, apiError } from '@/server/auth'
-import { createTraceCollector } from '@/server/observability'
+import { createTraceCollector, scheduleCollectorFlush } from '@/server/observability'
 import { runOrchestrator } from '@/server/employee/agents/orchestrator'
 import {
   appendMessage,
@@ -229,6 +229,12 @@ export async function POST(request: Request) {
         stopReason: result.stopReason,
       })
 
+      // The orchestrator flushes the trace from inside runAgent with its raw
+      // (often empty, for tool/clarification turns) output. Persist the same
+      // guaranteed-visible reply the user receives so the admin trace matches.
+      collector.setResult({ finalReply: reply })
+      void scheduleCollectorFlush(collector)
+
       await appendMessage(db, {
         id: crypto.randomUUID(),
         conversation_id: conversationId,
@@ -331,6 +337,10 @@ export async function POST(request: Request) {
             status: result.status,
             stopReason: result.stopReason,
           })
+
+          // Mirror the guaranteed-visible reply into the trace (see non-stream path).
+          collector.setResult({ finalReply: reply })
+          void scheduleCollectorFlush(collector)
 
           await appendMessage(db, {
             id: crypto.randomUUID(),

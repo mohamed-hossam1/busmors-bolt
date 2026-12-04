@@ -54,7 +54,16 @@ export default function TraceInspector({ detail, backQuery }: { detail: AdminTra
     }
     return initial
   })
-  const [selectedId, setSelectedId] = useState<string | null>(tree.roots[0]?.event.id ?? null)
+  const [selectedId, setSelectedId] = useState<string | null>(() => {
+    // Prefer a completed agent node so the inspector opens on a node that
+    // actually carries output, not the initial `running` marker (which never does).
+    const nodes = [...tree.byId.values()]
+    const completedAgent = nodes.find(
+      (node) => node.kind === 'agent' && (node.event.status ?? '').toLowerCase() === 'completed',
+    )
+    const anyAgent = nodes.find((node) => node.kind === 'agent')
+    return (completedAgent ?? anyAgent ?? tree.roots[0])?.event.id ?? null
+  })
 
   const selected = selectedId ? tree.byId.get(selectedId)?.event ?? null : null
   const trace = detail.trace
